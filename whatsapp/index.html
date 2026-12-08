@@ -421,15 +421,32 @@ function enxuta(c,fl){ /* tira as falas (peso) e deixa a prévia e os sinais de 
 async function buscarAnteriores(forcar){
   if(!SB||!D||AH.lendo||(AH.em&&!forcar&&Date.now()-AH.em<TTL_HIST)) return;
   AH.lendo=true; var hj=hojeBR(), r={data:[]};
+  /* (07/12, Issue 108) depois da 1ª leitura do dia, só as linhas que mudaram desde a última (atualizado_em), inclusive as que viraram Resolvido
+     (saem da lista); na virada do dia, ou sem marca, lê tudo de novo. Antes: até 1250 conversas inteiras a cada 30 min com o app aberto */
+  var inc=!!(AH.convs&&AH.hj===hj&&AH.marca);
   /* o Supabase entrega no máximo 1000 linhas por pedido (o limit(300) antigo cortava as conversas mais velhas): páginas de 250, até 1200 */
   try{for(var p=0;p<5;p++){
-    var q=await SB.from('app_conversas').select('id,dia,dados').gte('dia',DESDE).lt('dia',hj).or('cor.is.null,cor.neq.verde').order('dia',{ascending:false}).order('id').range(p*250,p*250+249);
+    var q=SB.from('app_conversas').select('id,dia,cor,dados,atualizado_em').gte('dia',DESDE).lt('dia',hj);
+    q=inc?q.gt('atualizado_em',AH.marca).order('atualizado_em').order('id'):q.or('cor.is.null,cor.neq.verde').order('dia',{ascending:false}).order('id');
+    q=await q.range(p*250,p*250+249);
     if(q.error){r=q;break;} r.data=r.data.concat(q.data||[]); if((q.data||[]).length<250) break;}
   }catch(e){r={error:e};}
   AH.lendo=false; AH.em=Date.now(); /* com erro, também espera o prazo: nada de tentar a cada 30 s */
   if(r.error||!r.data) return;
-  AH.cheio=r.data.length>=1250;
-  AH.convs=r.data.map(function(x){var c=x.dados||{}; c.id=c.id||x.id; c.dia=x.dia; return enxuta(c);});
+  var marca=AH.marca||'', vis=AH.vis||{}, idDe=function(x){return (x.dados&&x.dados.id)||x.id;};
+  r.data.forEach(function(x){if(x.atualizado_em&&(!marca||Date.parse(x.atualizado_em)>Date.parse(marca))) marca=x.atualizado_em;});
+  AH.marca=marca; AH.hj=hj;
+  if(inc){
+    var novos=r.data.filter(function(x){return vis[idDe(x)]!==x.atualizado_em;}); /* só entra o que mudou (hora do próprio servidor que grava: o relógio do celular não entra na conta) */
+    if(!novos.length) return; /* nada novo: nem redesenha */
+    var m={}; AH.convs.forEach(function(c){m[c.id]=c;});
+    novos.forEach(function(x){var id=idDe(x); vis[id]=x.atualizado_em; if(x.cor==='verde'){delete m[id];return;} var c=x.dados||{}; c.id=id; c.dia=x.dia; m[id]=enxuta(c);});
+    AH.convs=Object.keys(m).map(function(k){return m[k];}).sort(function(a,b){return a.dia<b.dia?1:a.dia>b.dia?-1:a.id<b.id?-1:a.id>b.id?1:0;});
+  }else{
+    AH.cheio=r.data.length>=1250;
+    AH.vis=vis={}; r.data.forEach(function(x){vis[idDe(x)]=x.atualizado_em;});
+    AH.convs=r.data.map(function(x){var c=x.dados||{}; c.id=idDe(x); c.dia=x.dia; return enxuta(c);});
+  }
   render();
 }
 /* filtro de dia: as falas daquele dia (app_mensagens, por 'quando', só id da conversa e quem falou) dizem quais conversas entram;
@@ -940,12 +957,12 @@ async function iniciarTempoReal(dia){
   RT.iniciando=true; var m=await lerRT(dia); RT.iniciando=false;
   if(!m) return; /* tabela ainda não existe ou sem acesso: fica no pacote */
   RT.convs=m; RT.dia=dia;
-  var muda=function(p){if(p.eventType==='DELETE'){if(p.old&&p.old.id) delete RT.convs[p.old.id];}else if(p.new&&p.new.id&&p.new.dia===RT.dia) RT.convs[p.new.id]=p.new.dados; limpaLocais(); render();};
+  var muda=function(p){RT.ultimo=Date.now(); if(p.eventType==='DELETE'){if(p.old&&p.old.id) delete RT.convs[p.old.id];}else if(p.new&&p.new.id&&p.new.dia===RT.dia) RT.convs[p.new.id]=p.new.dados; limpaLocais(); render();};
   RT.canal=SB.channel('app-conversas-'+dia)
     .on('postgres_changes',{event:'INSERT',schema:'public',table:'app_conversas',filter:'dia=eq.'+dia},muda)
     .on('postgres_changes',{event:'UPDATE',schema:'public',table:'app_conversas',filter:'dia=eq.'+dia},muda)
     .on('postgres_changes',{event:'DELETE',schema:'public',table:'app_conversas'},muda) /* apagar não aceita filtro: chega só a chave */
-    .subscribe(function(st){var v=st==='SUBSCRIBED'; if(v===RT.vivo) return; RT.vivo=v; render();
+    .subscribe(function(st){var v=st==='SUBSCRIBED'; if(v===RT.vivo) return; RT.vivo=v; if(v) RT.ultimo=Date.now(); render(); if(!v&&EM) buscar(); /* (07/12) caiu: o pacote inteiro volta já */
       if(v) lerRT(RT.dia).then(function(m2){if(m2){RT.convs=m2;limpaLocais();render();}});});
 }
 /* (19/11, fase D) histórico: ao abrir a conversa, as falas dos dias anteriores (app_mensagens, 90 dias). Sem a tabela, nada aparece */
@@ -1049,7 +1066,7 @@ function vSheetNum(){
   var h='<div class="sh-h"><h3>Número</h3><button class="x" data-act="fechar" aria-label="Fechar">'+IC.x+'</button></div><div class="nlist">';
   h+='<button class="nrow" data-act="pick-num" data-id="" aria-pressed="'+(!S.num)+'"><span class="dot '+pior+'"></span><div class="mid"><div class="t1"><span class="nm">Todos</span></div></div><span class="q">'+t.env+' <small>/ '+t.teto+'</small></span><span class="stc"></span></button>';
   C.forEach(function(c){
-    var st=ST[c.st]||ST.ok, q=((D&&D.convs)||[]).filter(function(x){return x.chip===c.nome&&x.quer&&!x.antiga&&!resolvida(x);}).length;
+    var st=ST[c.st]||ST.ok, q=convsDoDia().filter(function(x){return x.chip===c.nome&&x.quer&&!x.antiga&&!resolvida(x);}).length;
     h+='<button class="nrow" data-act="pick-num" data-id="'+esc(c.nome)+'" aria-pressed="'+(S.num===c.nome)+'"><span class="dot '+st[1]+'"></span><div class="mid"><div class="t1"><span class="nm">'+esc(c.nome)+'</span>'+(q?'<span class="count bad">'+q+'</span>':'')+'</div></div><span class="q">'+c.env+' <small>/ '+c.teto+'</small></span><span class="stc">'+pill(st[0],st[1])+'</span></button>';
   });
   h+='</div><button class="btn" data-act="sair">Sair</button>';
@@ -1132,11 +1149,22 @@ function render(){
 }
 
 /* ---------- banco ---------- */
+/* (07/12, Issue 108) com o tempo real no ar, as conversas de hoje chegam por ele (convsDoDia): o pacote vem sem elas, só chips, chaves,
+   tipos e gráfico. Caiu o tempo real, a próxima leitura volta a trazer o pacote inteiro (e a queda já pede uma leitura na hora) */
+/* vigia (07/12, parecer do auditor): o canal diz "conectado" mas não entrega nada. Sinal: o pacote inteiro (a cada 10 min) tem conversa do
+   dia que o tempo real não tem e o canal está calado há 5 min. Aí o canal é desfeito e religado, relendo a tabela do dia */
+function canalMudo(){if(!RT.vivo||!RT.convs||!D||!D.convs||Date.now()-(RT.ultimo||0)<300000) return false;
+  return D.convs.some(function(c){return c&&c.id&&!c.antiga&&!RT.convs[c.id];});}
+var PACOTE_LEVE='atualizado_em,v:dados->v,geradoEm:dados->>geradoEm,dia:dados->>dia,chips:dados->chips,tipos:dados->tipos,chaves:dados->chaves,hist:dados->hist';
 async function buscar(){
-  var r=await SB.from('painel_dados').select('dados,atualizado_em').eq('id','app-whatsapp').maybeSingle();
+  var leve=!!(RT.vivo&&D&&D.convs&&Date.now()-(buscar.cheio||0)<600000);
+  var r=await SB.from('painel_dados').select(leve?PACOTE_LEVE:'dados,atualizado_em').eq('id','app-whatsapp').maybeSingle();
   if(r.error){ERRO='Não consegui ler os dados';render();return;}
   if(!r.data){ERRO='Sem acesso a este app';D=null;render();return;}
-  ERRO=''; D=r.data.dados; if(!D.geradoEm) D.geradoEm=r.data.atualizado_em;
+  var x=r.data;
+  if(!leve) buscar.cheio=Date.now();
+  ERRO=''; D=leve?{v:x.v,geradoEm:x.geradoEm,dia:x.dia,chips:x.chips||[],tipos:x.tipos||[],chaves:x.chaves||[],hist:x.hist||[],convs:D.convs}:x.dados; if(!D.geradoEm) D.geradoEm=x.atualizado_em;
+  if(!leve&&canalMudo()){try{SB.removeChannel(RT.canal);}catch(e){} RT={convs:null,canal:null,vivo:false,dia:''};} /* canal mudo: religa logo abaixo (iniciarTempoReal) */
   (D.chaves||[]).forEach(function(k){if(S.swLocal['k:'+k.nome]===!!k.ligada)delete S.swLocal['k:'+k.nome];}); /* o servidor já mostra o novo estado */
   (D.chips||[]).forEach(function(c){if(S.swLocal['c:'+c.conta]===!!c.envio)delete S.swLocal['c:'+c.conta];});
   limpaLocais();
