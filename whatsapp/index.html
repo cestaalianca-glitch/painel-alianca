@@ -874,8 +874,7 @@ function TEXTO(k){
   var T=(D&&D.textos)||{};
   if(T[k]) return T[k];
   return k==='pix'?'O Pix é [a chave da Aliança], em nome de [o titular].\nDepois me manda o comprovante aqui, por favor.'
-    :'[Os dois tipos de cesta com o preço e o link para montar a sua, igual ao catálogo do site.]
-Qual delas você prefere?';
+    :'[Os dois tipos de cesta com o preço e o link para montar a sua, igual ao catálogo do site.]\nQual delas você prefere?';
 }
 function vEnvio(){
   var e=S.envio, c=acharConv(e.conv); if(!c){S.envio=null;return '';}
